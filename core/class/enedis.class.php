@@ -90,6 +90,72 @@ class enedis extends eqLogic {
     $cron->save();
   }
 
+  /**
+   * Find the oldest absent day within the rolling recovery horizon.
+   * API requests are bounded to 90 days and include a two-day overlap.
+   * Existing historical entries are never removed for absent API points.
+   */
+  private function dailyBackfillStart($cmd, $days = 90) {
+    $lastDay = date('Y-m-d', strtotime('yesterday'));
+    $firstDay = date('Y-m-d', strtotime('-' . ($days - 1) . ' days', strtotime($lastDay)));
+    $known = array();
+    foreach ($cmd->getHistory($firstDay . ' 00:00:00', $lastDay . ' 23:59:59') as $item) {
+      $known[substr($item->getDatetime(), 0, 10)] = true;
+    }
+    $firstMissing = null;
+    for ($t = strtotime($firstDay); $t <= strtotime($lastDay); $t = strtotime('+1 day', $t)) {
+      $day = date('Y-m-d', $t);
+      if (!isset($known[$day])) {
+        $firstMissing = $day;
+        break;
+      }
+    }
+    if ($firstMissing === null) {
+      return null;
+    }
+    $overlap = date('Y-m-d', strtotime('-2 days', strtotime($firstMissing)));
+    return max($firstDay, $overlap);
+  }
+
+  /**
+   * Recompute cumulative monthly/yearly values from actual daily history.
+   * The first changed date is used to avoid rewriting unaffected earlier days.
+   */
+  private function rebuildDailyTotals($dailyCmd, $monthlyCmd, $yearlyCmd, $firstChanged) {
+    $yearStart = substr($firstChanged, 0, 4) . '-01-01';
+    $history = $dailyCmd->getHistory($yearStart . ' 00:00:00', date('Y-m-d') . ' 23:59:59');
+    $dailyValues = array();
+    foreach ($history as $item) {
+      $day = substr($item->getDatetime(), 0, 10);
+      $dailyValues[$day] = (float) $item->getValue();
+    }
+    ksort($dailyValues, SORT_STRING);
+    $month = $year = '';
+    $monthTotal = $yearTotal = 0;
+    $count = 0;
+    foreach ($dailyValues as $day => $value) {
+      if (substr($day, 0, 4) !== $year) {
+        $year = substr($day, 0, 4);
+        $yearTotal = 0;
+      }
+      if (substr($day, 0, 7) !== $month) {
+        $month = substr($day, 0, 7);
+        $monthTotal = 0;
+      }
+      $monthTotal += $value;
+      $yearTotal += $value;
+      if ($day >= $firstChanged) {
+        $function = ($day === date('Y-m-d', strtotime('yesterday'))) ? 'event' : 'addHistoryValue';
+        $timestamp = $day . ' 00:00:00';
+        $this->recordData($monthlyCmd, $monthTotal, $timestamp, $function);
+        $this->recordData($yearlyCmd, $yearTotal, $timestamp, $function);
+        $count++;
+      }
+    }
+    log::add(__CLASS__, 'info', $this->getHumanName() .
+      ' Cumulative totals rebuilt from ' . $firstChanged . ' (' . $count . ' days)');
+  }
+
   public function refreshData($_startDate = null, $_toRefresh = array()) {
     if ($this->getIsEnable() == 1) {
       log::add(__CLASS__, 'debug', $this->getHumanName() . ' -----------------------------------------------------------------------');
@@ -111,38 +177,52 @@ class enedis extends eqLogic {
         $measureName = ($measureType == 'consumption') ? 'consommation' : 'production';
         $dailyCmd = $this->getCmd('info', 'daily_' . $measureType);
         $dailyCmd->execCmd();
-        if (empty($_startDate) && $dailyCmd->getCollectDate() >= date('Y-m-d', strtotime('-1 day'))) {
-          log::add(__CLASS__, 'debug', $this->getHumanName() . ' ' . __('Données journalières déjà enregistrées pour le', __FILE__) . ' ' . date('d/m/Y', strtotime('-1 day')));
+        $dailyStart = empty($_startDate) ? $this->dailyBackfillStart($dailyCmd) : $start_date;
+        if (empty($_startDate) && $dailyStart === null) {
+          log::add(__CLASS__, 'debug', $this->getHumanName() . ' Daily ' . $measureType . ' history complete over last 90 days');
         } else if (empty($_toRefresh) || isset($_toRefresh['daily_' . $measureType])) {
           $to_refresh['daily_' . $measureType] = true;
           $monthlyCmd = $this->getCmd('info', 'monthly_' . $measureType);
           $yearlyCmd = $this->getCmd('info', 'yearly_' . $measureType);
           $currentMonth = $currentYear = '';
+          $firstChanged = null;
 
-          log::add(__CLASS__, 'debug', $this->getHumanName() . ' ' . __('Récupération des données journalières', __FILE__) . ' : ' . $measureType . '?start=' . $start_date . '&end=' . $end_date);
-          foreach ($this->getMeasures($measureName . '_quotidienne', $start_date, $end_date) as $date => $value) {
+          log::add(__CLASS__, 'debug', $this->getHumanName() . ' ' . __('Récupération des données journalières', __FILE__) . ' : ' . $measureType . '?start=' . $dailyStart . '&end=' . $end_date);
+          foreach ($this->getMeasures($measureName . '_quotidienne', $dailyStart, $end_date) as $date => $value) {
             $valueTimestamp = strtotime($date);
+            $day = date('Y-m-d', $valueTimestamp);
 
-            if (date('Y-m', $valueTimestamp) != $currentMonth) {
-              $currentMonth = date('Y-m', $valueTimestamp);
-              $returnMonthValue = 0;
-            }
-            if (date('Y', $valueTimestamp) != $currentYear) {
-              $currentYear = date('Y', $valueTimestamp);
-              $returnYearValue = 0;
-            }
-            $returnMonthValue += $value;
-            $returnYearValue += $value;
-
-            if (empty($_startDate) && date('Y-m-d', $valueTimestamp) >= date('Y-m-d', strtotime('-1 day ' . $end_date))) {
-              unset($to_refresh['daily_' . $measureType]);
-              $this->recordData($dailyCmd, $value, date('Y-m-d 00:00:00', $valueTimestamp), 'event');
-              $this->recordData($monthlyCmd, $returnMonthValue, date('Y-m-d 00:00:00', $valueTimestamp), 'event');
-              $this->recordData($yearlyCmd, $returnYearValue, date('Y-m-d 00:00:00', $valueTimestamp), 'event');
+            if (empty($_startDate)) {
+              if ($this->recordData($dailyCmd, $value, $day . ' 00:00:00',
+                $day === date('Y-m-d', strtotime('yesterday')) ? 'event' : 'addHistoryValue')) {
+                if ($firstChanged === null || $day < $firstChanged) {
+                  $firstChanged = $day;
+                }
+              }
             } else {
-              $this->recordData($dailyCmd, $value, date('Y-m-d 00:00:00', $valueTimestamp));
-              $this->recordData($monthlyCmd, $returnMonthValue, date('Y-m-d 00:00:00', $valueTimestamp));
-              $this->recordData($yearlyCmd, $returnYearValue, date('Y-m-d 00:00:00', $valueTimestamp));
+              // Preserve the existing manual-history behavior.
+              if (date('Y-m', $valueTimestamp) != $currentMonth) {
+                $currentMonth = date('Y-m', $valueTimestamp);
+                $returnMonthValue = 0;
+              }
+              if (date('Y', $valueTimestamp) != $currentYear) {
+                $currentYear = date('Y', $valueTimestamp);
+                $returnYearValue = 0;
+              }
+              $returnMonthValue += $value;
+              $returnYearValue += $value;
+              $this->recordData($dailyCmd, $value, $day . ' 00:00:00');
+              $this->recordData($monthlyCmd, $returnMonthValue, $day . ' 00:00:00');
+              $this->recordData($yearlyCmd, $returnYearValue, $day . ' 00:00:00');
+            }
+          }
+          if (empty($_startDate)) {
+            if ($firstChanged !== null) {
+              $this->rebuildDailyTotals($dailyCmd, $monthlyCmd, $yearlyCmd, $firstChanged);
+            }
+            // The presence of every day matters, not only the latest date.
+            if ($this->dailyBackfillStart($dailyCmd) === null) {
+              unset($to_refresh['daily_' . $measureType]);
             }
           }
         }
@@ -335,6 +415,7 @@ class enedis extends eqLogic {
         $cmd->addHistoryValue($formattedValue, $date);
       }
     }
+    return $record;
   }
 
   public function preInsert() {
