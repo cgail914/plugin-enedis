@@ -264,29 +264,56 @@ class enedis extends eqLogic {
         if ($this->getConfiguration('no_load_curve', 0) != 1) {
           $loadCmd = $this->getCmd('info', $measureType . '_load_curve');
           $loadCmd->execCmd();
-          $loadStart = empty($_startDate) ? $this->loadBackfillStart($loadCmd) : $start_date_load;
-          if (empty($_startDate) && $loadStart === null) {
+          $loadKey = $measureType . '_load_curve';
+          $missingBefore = empty($_startDate) ? $this->loadBackfillStart($loadCmd) : null;
+          if (empty($_startDate) && $missingBefore === null) {
             log::add(__CLASS__, 'debug', $this->getHumanName() .
               ' Load curve complete over last 90 days: ' . $measureType);
-          } else if (empty($_toRefresh) || isset($_toRefresh[$measureType . '_load_curve'])) {
-            $to_refresh[$measureType . '_load_curve'] = true;
-            $loadEnd = empty($_startDate)
-              ? min(date('Y-m-d'), date('Y-m-d', strtotime('+5 days ' . $loadStart)))
-              : $end_date_load;
+          } else if (empty($_toRefresh) || isset($_toRefresh[$loadKey])) {
+            $to_refresh[$loadKey] = true;
+            $resource = 'courbe_de_charge_' . $measureName;
 
-            log::add(__CLASS__, 'debug', $this->getHumanName() . ' ' .
-              __('Récupération des données horaires', __FILE__) . ' : ' .
-              $measureType . '?start=' . $loadStart . '&end=' . $loadEnd);
-            $loadMeasures = $this->getMeasures('courbe_de_charge_' . $measureName, $loadStart, $loadEnd);
-            foreach ($loadMeasures as $date => $value) {
-              if (empty($_startDate) && $date >= date('Y-m-d')) {
-                $this->recordData($loadCmd, $value, $date, 'event');
-              } else {
+            if (!empty($_startDate)) {
+              // Keep the manual historical retrieval unchanged: one 7-day request.
+              log::add(__CLASS__, 'debug', $this->getHumanName() . ' ' .
+                __('Récupération des données horaires', __FILE__) . ' : ' .
+                $measureType . '?start=' . $start_date_load . '&end=' . $end_date_load);
+              foreach ($this->getMeasures($resource, $start_date_load, $end_date_load) as $date => $value) {
                 $this->recordData($loadCmd, $value, $date);
               }
-            }
-            if (empty($_startDate) && $this->loadBackfillStart($loadCmd) === null) {
-              unset($to_refresh[$measureType . '_load_curve']);
+            } else {
+              // Priority 1: recent five-day period, irrespective of older gaps.
+              $recentStart = date('Y-m-d', strtotime('-5 days'));
+              $recentEnd = date('Y-m-d');
+              log::add(__CLASS__, 'debug', $this->getHumanName() .
+                ' Load curve RECENT ' . $measureType . ': ' . $recentStart . ' -> ' . $recentEnd);
+              $recentMeasures = $this->getMeasures($resource, $recentStart, $recentEnd);
+              foreach ($recentMeasures as $date => $value) {
+                $this->recordData($loadCmd, $value, $date,
+                  $date >= date('Y-m-d') ? 'event' : 'addHistoryValue');
+              }
+
+              // Priority 2: fill the oldest gap, if it is outside the recent
+              // request. At most one additional request per cycle and stream.
+              // Never continue after a quota error.
+              if (!$this->quotaBlocked) {
+                $backfillStart = $this->loadBackfillStart($loadCmd);
+                if ($backfillStart !== null) {
+                  $backfillEnd = min(date('Y-m-d'), date('Y-m-d', strtotime('+5 days ' . $backfillStart)));
+                  if ($backfillStart < $recentStart) {
+                    log::add(__CLASS__, 'debug', $this->getHumanName() .
+                      ' Load curve BACKFILL ' . $measureType . ': ' .
+                      $backfillStart . ' -> ' . $backfillEnd);
+                    foreach ($this->getMeasures($resource, $backfillStart, $backfillEnd) as $date => $value) {
+                      $this->recordData($loadCmd, $value, $date);
+                    }
+                  }
+                }
+              }
+
+              if ($this->loadBackfillStart($loadCmd) === null) {
+                unset($to_refresh[$loadKey]);
+              }
             }
           }
         }
