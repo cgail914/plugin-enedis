@@ -74,7 +74,7 @@ class enedis extends eqLogic {
     // 16:00 retry, defer until the following morning.
     if ((int) date('G', $next_launch) < 8) {
       $next_launch = strtotime(date('Y-m-d', $next_launch) . ' 08:00');
-    } elseif ((int) date('G', $next_launch) > 16) {
+    } elseif ($next_launch > strtotime(date('Y-m-d', $next_launch) . ' 16:00')) {
       $next_launch = strtotime(date('Y-m-d', $next_launch) . ' +1 day 08:00');
     }
     log::add(__CLASS__, 'debug', $this->getHumanName() . ' ' . __('Prochaine programmation', __FILE__) . ' : ' . date('d/m/Y H:i', $next_launch));
@@ -163,7 +163,7 @@ class enedis extends eqLogic {
       if (empty($_startDate)) {
         $start_date = date('Y-01-01', strtotime('-1 day'));
         // The load-curve request window is chosen per meter below.
-        // Keep each API request to at most five days (240 half-hour points).
+        // Use five-day chunks to allow gradual recovery of delayed data.
         $start_date_load = date('Y-m-d', strtotime('-5 days'));
         $end_date = $end_date_load = date('Y-m-d');
       } else {
@@ -237,7 +237,7 @@ class enedis extends eqLogic {
 
             if (empty($_startDate)) {
               // Keep a per-meter cursor: a prolonged outage must not make
-              // earlier days unreachable when the API only returns 240 points.
+              // earlier days unreachable if the server is delayed for weeks.
               $cursorKey = 'load_curve_cursor_' . $this->getId() . '_' . $measureType;
               $cursor = config::byKey($cursorKey, __CLASS__, '');
               if (empty($cursor) || strtotime($cursor) === false) {
@@ -276,19 +276,26 @@ class enedis extends eqLogic {
         if ($measureType == 'consumption') {
           $dailyMaxCmd = $this->getCmd('info', 'daily_' . $measureType . '_max_power');
           $dailyMaxCmd->execCmd();
-          if (empty($_startDate) && $dailyMaxCmd->getCollectDate() >= date('Y-m-d', strtotime('-1 day'))) {
-            log::add(__CLASS__, 'debug', $this->getHumanName() . ' ' . __('Données de puissance déjà enregistrées pour le', __FILE__) . ' ' . date('d/m/Y', strtotime('-1 day')));
+          $powerStart = empty($_startDate) ? $this->dailyBackfillStart($dailyMaxCmd) : $start_date;
+          if (empty($_startDate) && $powerStart === null) {
+            log::add(__CLASS__, 'debug', $this->getHumanName() .
+              ' Maximum power history complete over last 90 days');
           } else if (empty($_toRefresh) || isset($_toRefresh['daily_' . $measureType . '_max_power'])) {
             $to_refresh['daily_' . $measureType . '_max_power'] = true;
 
-            log::add(__CLASS__, 'debug', $this->getHumanName() . ' ' . __('Récupération des données de puissance', __FILE__) . ' : ' . $measureType . '?start=' . $start_date . '&end=' . $end_date);
-            foreach ($this->getMeasures('puissance_conso_max_quotidienne', $start_date, $end_date, '&mesuresPas=P1D&grandeurPhysique=PMA') as $date => $value) {
-              if (empty($_startDate) && $date >= date('Y-m-d', strtotime('-1 day ' . $end_date))) {
-                unset($to_refresh['daily_' . $measureType . '_max_power']);
+            log::add(__CLASS__, 'debug', $this->getHumanName() . ' ' .
+              __('Récupération des données de puissance', __FILE__) . ' : ' .
+              $measureType . '?start=' . $powerStart . '&end=' . $end_date);
+            foreach ($this->getMeasures('puissance_conso_max_quotidienne', $powerStart, $end_date, '&mesuresPas=P1D&grandeurPhysique=PMA') as $date => $value) {
+              $day = substr($date, 0, 10);
+              if (empty($_startDate) && $day === date('Y-m-d', strtotime('yesterday'))) {
                 $this->recordData($dailyMaxCmd, $value, $date, 'event');
               } else {
                 $this->recordData($dailyMaxCmd, $value, $date);
               }
+            }
+            if (empty($_startDate) && $this->dailyBackfillStart($dailyMaxCmd) === null) {
+              unset($to_refresh['daily_' . $measureType . '_max_power']);
             }
           }
         }
