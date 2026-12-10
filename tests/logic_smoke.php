@@ -2,7 +2,7 @@
 // Self-contained behavioral checks. Does not modify Jeedom.
 date_default_timezone_set('Europe/Zurich');
 function __($text, $file = null) { return $text; }
-class eqLogic {}
+class eqLogic { public function getHumanName() { return '[SmokeTest][Enedis]'; } }
 class cmd {}
 class log { public static function add($class, $level, $message) {} }
 class history {
