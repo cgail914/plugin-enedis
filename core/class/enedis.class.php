@@ -64,18 +64,28 @@ class enedis extends eqLogic {
   }
 
   public function reschedule($options = array(), $_retryAt = null) {
-    // Daily synchronization, not real-time monitoring.
-    $next_launch = empty($options) ? strtotime('tomorrow 08:00') : time() + 2 * 3600;
+    // Fixed daily slots: 08:00, 10:00, 12:00, 14:00, 16:00.
+    // Schedule the earliest slot after the retry deadline, never earlier
+    // than the cloud/Enedis backoff requirement.
+    $notBefore = empty($options) && $_retryAt === null
+      ? strtotime('tomorrow 08:00')
+      : time() + 2 * 3600;
     if ($_retryAt !== null) {
-      $next_launch = max(time() + 60, (int) $_retryAt);
+      $notBefore = max(time() + 60, (int) $_retryAt);
     }
-
-    // Only schedule during the 08:00-16:59 window; after the final
-    // 16:00 retry, defer until the following morning.
-    if ((int) date('G', $next_launch) < 8) {
-      $next_launch = strtotime(date('Y-m-d', $next_launch) . ' 08:00');
-    } elseif ($next_launch > strtotime(date('Y-m-d', $next_launch) . ' 16:00')) {
-      $next_launch = strtotime(date('Y-m-d', $next_launch) . ' +1 day 08:00');
+    $next_launch = null;
+    for ($dayOffset = 0; $dayOffset <= 3 && $next_launch === null; $dayOffset++) {
+      $day = date('Y-m-d', strtotime('+' . $dayOffset . ' days'));
+      foreach (array(8, 10, 12, 14, 16) as $hour) {
+        $slot = strtotime($day . ' ' . sprintf('%02d:00', $hour));
+        if ($slot >= $notBefore && $slot > time()) {
+          $next_launch = $slot;
+          break;
+        }
+      }
+    }
+    if ($next_launch === null) {
+      $next_launch = strtotime('tomorrow 08:00');
     }
     log::add(__CLASS__, 'debug', $this->getHumanName() . ' ' . __('Prochaine programmation', __FILE__) . ' : ' . date('d/m/Y H:i', $next_launch));
     $options['enedis_id'] = intval($this->getId());
@@ -400,7 +410,8 @@ class enedis extends eqLogic {
     if ($isLoad) {
       // Every half-hour has its own value. Checking whether ANY value exists
       // later on the same day silently discarded almost all load-curve points.
-      $histories = $cmd->getHistory($date, $date);
+      $day = substr($date, 0, 10);
+      $histories = $cmd->getHistory($day . ' 00:00:00', $day . ' 23:59:59');
       $exact = array();
       foreach ($histories as $historyItem) {
         if ($historyItem->getDatetime() === $date) {
