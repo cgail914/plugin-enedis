@@ -96,7 +96,9 @@ class enedis extends eqLogic {
       log::add(__CLASS__, 'debug', $this->getHumanName() . ' *** ' . __("Début d'interrogation des serveurs Enedis", __FILE__) . ' ***');
       if (empty($_startDate)) {
         $start_date = date('Y-01-01', strtotime('-1 day'));
-        $start_date_load = date('Y-m-d', strtotime('-7 days'));
+        // The load-curve request window is chosen per meter below.
+        // Keep each API request to at most five days (240 half-hour points).
+        $start_date_load = date('Y-m-d', strtotime('-5 days'));
         $end_date = $end_date_load = date('Y-m-d');
       } else {
         $start_date = $start_date_load = $_startDate;
@@ -153,13 +155,39 @@ class enedis extends eqLogic {
           } else if (empty($_toRefresh) || isset($_toRefresh[$measureType . '_load_curve'])) {
             $to_refresh[$measureType . '_load_curve'] = true;
 
+            if (empty($_startDate)) {
+              // Keep a per-meter cursor: a prolonged outage must not make
+              // earlier days unreachable when the API only returns 240 points.
+              $cursorKey = 'load_curve_cursor_' . $this->getId() . '_' . $measureType;
+              $cursor = config::byKey($cursorKey, __CLASS__, '');
+              if (empty($cursor) || strtotime($cursor) === false) {
+                $collected = $loadCmd->getCollectDate();
+                $anchor = !empty($collected) && strtotime($collected) !== false
+                  ? strtotime($collected) : strtotime('-7 days');
+                $cursor = date('Y-m-d', strtotime('-2 days', $anchor));
+              }
+              $start_date_load = $cursor;
+              $end_date_load = min(date('Y-m-d'), date('Y-m-d', strtotime('+5 days ' . $cursor)));
+            }
+
             log::add(__CLASS__, 'debug', $this->getHumanName() . ' ' . __('Récupération des données horaires', __FILE__) . ' : ' . $measureType . '?start=' . $start_date_load . '&end=' . $end_date_load);
-            foreach ($this->getMeasures('courbe_de_charge_' . $measureName, $start_date_load, $end_date_load) as $date => $value) {
+            $loadMeasures = $this->getMeasures('courbe_de_charge_' . $measureName, $start_date_load, $end_date_load);
+            foreach ($loadMeasures as $date => $value) {
               if (empty($_startDate) && $date >= $end_date_load) {
                 unset($to_refresh[$measureType . '_load_curve']);
                 $this->recordData($loadCmd, $value, $date, 'event');
               } else {
                 $this->recordData($loadCmd, $value, $date);
+              }
+            }
+            if (empty($_startDate) && !$this->quotaBlocked && !empty($loadMeasures)) {
+              // Advance only to the most recent actually received point,
+              // retaining a two-day overlap for late corrections.
+              $newCursor = date('Y-m-d', strtotime('-2 days', strtotime(max(array_keys($loadMeasures)))));
+              if ($newCursor > $start_date_load) {
+                config::save($cursorKey, $newCursor, __CLASS__);
+                log::add(__CLASS__, 'info', $this->getHumanName() .
+                  ' Load curve backfill cursor: ' . $start_date_load . ' -> ' . $newCursor);
               }
             }
           }
