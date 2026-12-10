@@ -118,6 +118,30 @@ class enedis extends eqLogic {
   }
 
   /**
+   * Find the earliest missing half-hour in the rolling 90-day history.
+   * A measure at 00:00 belongs to the previous delivery day.
+   * Daylight-saving changes are handled using actual elapsed half-hours.
+   */
+  private function loadBackfillStart($cmd, $days = 90) {
+    $yesterday = strtotime('yesterday');
+    $firstDay = strtotime('-' . ($days - 1) . ' days', $yesterday);
+    $firstDate = date('Y-m-d', $firstDay);
+    $known = array();
+    foreach ($cmd->getHistory($firstDate . ' 00:00:00', date('Y-m-d') . ' 00:00:00') as $item) {
+      $known[$item->getDatetime()] = true;
+    }
+    for ($day = $firstDay; $day <= $yesterday; $day = strtotime('+1 day', $day)) {
+      $next = strtotime('+1 day', $day);
+      for ($slot = $day + 1800; $slot <= $next; $slot += 1800) {
+        if (!isset($known[date('Y-m-d H:i:s', $slot)])) {
+          return max($firstDate, date('Y-m-d', strtotime('-1 day', $day)));
+        }
+      }
+    }
+    return null;
+  }
+
+  /**
    * Recompute cumulative monthly/yearly values from actual daily history.
    * The first changed date is used to avoid rewriting unaffected earlier days.
    */
@@ -230,45 +254,29 @@ class enedis extends eqLogic {
         if ($this->getConfiguration('no_load_curve', 0) != 1) {
           $loadCmd = $this->getCmd('info', $measureType . '_load_curve');
           $loadCmd->execCmd();
-          if (empty($_startDate) && $loadCmd->getCollectDate() >= date('Y-m-d')) {
-            log::add(__CLASS__, 'debug', $this->getHumanName() . ' ' . __('Données horaires déjà enregistrées pour le', __FILE__) . ' ' . date('d/m/Y', strtotime('-1 day')));
+          $loadStart = empty($_startDate) ? $this->loadBackfillStart($loadCmd) : $start_date_load;
+          if (empty($_startDate) && $loadStart === null) {
+            log::add(__CLASS__, 'debug', $this->getHumanName() .
+              ' Load curve complete over last 90 days: ' . $measureType);
           } else if (empty($_toRefresh) || isset($_toRefresh[$measureType . '_load_curve'])) {
             $to_refresh[$measureType . '_load_curve'] = true;
+            $loadEnd = empty($_startDate)
+              ? min(date('Y-m-d'), date('Y-m-d', strtotime('+5 days ' . $loadStart)))
+              : $end_date_load;
 
-            if (empty($_startDate)) {
-              // Keep a per-meter cursor: a prolonged outage must not make
-              // earlier days unreachable if the server is delayed for weeks.
-              $cursorKey = 'load_curve_cursor_' . $this->getId() . '_' . $measureType;
-              $cursor = config::byKey($cursorKey, __CLASS__, '');
-              if (empty($cursor) || strtotime($cursor) === false) {
-                $collected = $loadCmd->getCollectDate();
-                $anchor = !empty($collected) && strtotime($collected) !== false
-                  ? strtotime($collected) : strtotime('-7 days');
-                $cursor = date('Y-m-d', strtotime('-2 days', $anchor));
-              }
-              $start_date_load = $cursor;
-              $end_date_load = min(date('Y-m-d'), date('Y-m-d', strtotime('+5 days ' . $cursor)));
-            }
-
-            log::add(__CLASS__, 'debug', $this->getHumanName() . ' ' . __('Récupération des données horaires', __FILE__) . ' : ' . $measureType . '?start=' . $start_date_load . '&end=' . $end_date_load);
-            $loadMeasures = $this->getMeasures('courbe_de_charge_' . $measureName, $start_date_load, $end_date_load);
+            log::add(__CLASS__, 'debug', $this->getHumanName() . ' ' .
+              __('Récupération des données horaires', __FILE__) . ' : ' .
+              $measureType . '?start=' . $loadStart . '&end=' . $loadEnd);
+            $loadMeasures = $this->getMeasures('courbe_de_charge_' . $measureName, $loadStart, $loadEnd);
             foreach ($loadMeasures as $date => $value) {
               if (empty($_startDate) && $date >= date('Y-m-d')) {
-                unset($to_refresh[$measureType . '_load_curve']);
                 $this->recordData($loadCmd, $value, $date, 'event');
               } else {
                 $this->recordData($loadCmd, $value, $date);
               }
             }
-            if (empty($_startDate) && !$this->quotaBlocked && !empty($loadMeasures)) {
-              // Advance only to the most recent actually received point,
-              // retaining a two-day overlap for late corrections.
-              $newCursor = date('Y-m-d', strtotime('-2 days', strtotime(max(array_keys($loadMeasures)))));
-              if ($newCursor > $start_date_load) {
-                config::save($cursorKey, $newCursor, __CLASS__);
-                log::add(__CLASS__, 'info', $this->getHumanName() .
-                  ' Load curve backfill cursor: ' . $start_date_load . ' -> ' . $newCursor);
-              }
+            if (empty($_startDate) && $this->loadBackfillStart($loadCmd) === null) {
+              unset($to_refresh[$measureType . '_load_curve']);
             }
           }
         }
@@ -387,38 +395,48 @@ class enedis extends eqLogic {
   }
 
   public function recordData($cmd, $value, $date, $function = 'addHistoryValue') {
-    $record = false;
     $formattedValue = $cmd->formatValue($value);
-    if (strpos($cmd->getLogicalId(), 'load') !== false) {
-      if (date('Gi', strtotime($date)) == 2330) {
-        if (!is_object(history::byCmdIdDatetime($cmd->getId(), date('Y-m-d 00:00:00', strtotime('+1 day ' . $date))))) {
-          $record = true;
+    $isLoad = strpos($cmd->getLogicalId(), 'load') !== false;
+    if ($isLoad) {
+      // Every half-hour has its own value. Checking whether ANY value exists
+      // later on the same day silently discarded almost all load-curve points.
+      $histories = $cmd->getHistory($date, $date);
+      $exact = array();
+      foreach ($histories as $historyItem) {
+        if ($historyItem->getDatetime() === $date) {
+          $exact[] = $historyItem;
         }
-      } else if (date('Gi', strtotime($date)) == 000) {
-        if (!is_object(history::byCmdIdDatetime($cmd->getId(), $date))) {
-          $record = true;
-        }
-      } else if (empty($cmd->getHistory($date, date('Y-m-d 23:59:59', strtotime($date))))) {
-        $record = true;
       }
+      $histories = $exact;
     } else {
-      $day = date('Y-m-d', strtotime($date));
+      $day = substr($date, 0, 10);
       $histories = $cmd->getHistory($day . ' 00:00:00', $day . ' 23:59:59');
-      if (empty($histories)) {
-        $record = true;
-      } else if (count($histories) > 1 || $histories[0]->getValue() != $formattedValue) {
-        log::add(__CLASS__, 'debug', $cmd->getHumanName() . ' ' . __("Correction de l'historique", __FILE__) . ' : ' . $day . ' => ' . $histories[0]->getValue() . ' > ' . $formattedValue);
+    }
+
+    if (empty($histories)) {
+      $record = true;
+    } elseif (count($histories) > 1 || (float) $histories[0]->getValue() != (float) $formattedValue) {
+      log::add(__CLASS__, 'debug', $cmd->getHumanName() . ' ' .
+        __("Correction de l'historique", __FILE__) . ' : ' . $date .
+        ' => ' . $histories[0]->getValue() . ' > ' . $formattedValue);
+      if ($isLoad) {
+        history::removes($cmd->getId(), $date, $date);
+      } else {
         history::removes($cmd->getId(), $day . ' 00:00:00', $day . ' 23:59:59');
-        $record = true;
       }
+      $record = true;
+    } else {
+      $record = false;
     }
 
     if ($record) {
       if ($function === 'event') {
-        log::add(__CLASS__, 'debug', $cmd->getHumanName() . ' ' . __('Mise à jour de la valeur', __FILE__) . ' : ' . $date . ' => ' . $formattedValue);
+        log::add(__CLASS__, 'debug', $cmd->getHumanName() . ' ' .
+          __('Mise à jour de la valeur', __FILE__) . ' : ' . $date . ' => ' . $formattedValue);
         $cmd->event($value, $date);
       } else {
-        log::add(__CLASS__, 'debug', $cmd->getHumanName() . ' ' . __('Enregistrement historique', __FILE__) . ' : ' . $date . ' => ' . $formattedValue);
+        log::add(__CLASS__, 'debug', $cmd->getHumanName() . ' ' .
+          __('Enregistrement historique', __FILE__) . ' : ' . $date . ' => ' . $formattedValue);
         $cmd->addHistoryValue($formattedValue, $date);
       }
     }
