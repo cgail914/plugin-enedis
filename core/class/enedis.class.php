@@ -173,7 +173,7 @@ class enedis extends eqLogic {
             log::add(__CLASS__, 'debug', $this->getHumanName() . ' ' . __('Récupération des données horaires', __FILE__) . ' : ' . $measureType . '?start=' . $start_date_load . '&end=' . $end_date_load);
             $loadMeasures = $this->getMeasures('courbe_de_charge_' . $measureName, $start_date_load, $end_date_load);
             foreach ($loadMeasures as $date => $value) {
-              if (empty($_startDate) && $date >= $end_date_load) {
+              if (empty($_startDate) && $date >= date('Y-m-d')) {
                 unset($to_refresh[$measureType . '_load_curve']);
                 $this->recordData($loadCmd, $value, $date, 'event');
               } else {
