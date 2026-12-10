@@ -20,6 +20,8 @@
 require_once __DIR__  . '/../../../../core/php/core.inc.php';
 
 class enedis extends eqLogic {
+  private $quotaBlocked = false;
+  private $quotaRetryAt = null;
 
   public static $_widgetPossibility = array(
     'custom' => true,
@@ -61,11 +63,19 @@ class enedis extends eqLogic {
     $eqLogic->refreshData(null, $options);
   }
 
-  public function reschedule($options = array()) {
-    if (empty($options)) {
-      $next_launch = strtotime('+1 day ' . date('Y-m-d ' . mt_rand(3, 6) . ':' . mt_rand(1, 59)));
-    } else {
-      $next_launch = strtotime('+30 minutes ' . date('Y-m-d H:i'));
+  public function reschedule($options = array(), $_retryAt = null) {
+    // Daily synchronization, not real-time monitoring.
+    $next_launch = empty($options) ? strtotime('tomorrow 08:00') : time() + 2 * 3600;
+    if ($_retryAt !== null) {
+      $next_launch = max(time() + 60, (int) $_retryAt);
+    }
+
+    // Only schedule during the 08:00-16:59 window; after the final
+    // 16:00 retry, defer until the following morning.
+    if ((int) date('G', $next_launch) < 8) {
+      $next_launch = strtotime(date('Y-m-d', $next_launch) . ' 08:00');
+    } elseif ((int) date('G', $next_launch) > 16) {
+      $next_launch = strtotime(date('Y-m-d', $next_launch) . ' +1 day 08:00');
     }
     log::add(__CLASS__, 'debug', $this->getHumanName() . ' ' . __('Prochaine programmation', __FILE__) . ' : ' . date('d/m/Y H:i', $next_launch));
     $options['enedis_id'] = intval($this->getId());
@@ -178,10 +188,12 @@ class enedis extends eqLogic {
 
       if (empty($_startDate)) {
         $this->refreshWidget();
-        if (empty($to_refresh)) {
+        if ($this->quotaBlocked) {
+          $this->reschedule(array(), $this->quotaRetryAt);
+        } else if (empty($to_refresh)) {
           log::add(__CLASS__, 'debug', $this->getHumanName() . ' ' . __('Toutes les données ont été récupérées', __FILE__));
           $this->reschedule();
-        } else if (date('G') >= 19) {
+        } else if (date('G') >= 16) {
           log::add(__CLASS__, 'debug', $this->getHumanName() . ' ' . __('Arrêt des appels aux serveurs Enedis', __FILE__));
           $this->reschedule();
         } else {
@@ -206,7 +218,39 @@ class enedis extends eqLogic {
   }
 
   public function getMeasures(string $_resource, string $_start, string $_end, string $_params = ''): array {
+    if ($this->quotaBlocked) {
+      return array();
+    }
     $data = $this->callEnedis('/mesure_synchrone_auto/v2/' . $_resource . '?pointId=' . $this->getConfiguration('usage_point_id') . '&dateDebut=' . $_start . '&dateFin=' . $_end . $_params);
+    $errorText = isset($data['error']) && is_scalar($data['error']) ? (string) $data['error'] : '';
+    $quotaError = is_array($data) && (
+      (isset($data['code']) && (string) $data['code'] === '900804') ||
+      stripos($errorText, 'Quotas exceeded for enedis2') !== false
+    );
+    if ($quotaError) {
+      log::add(__CLASS__, 'warning', $this->getHumanName() .
+        ' API ' . $_resource . ' : ' . json_encode($data, JSON_UNESCAPED_SLASHES));
+      $this->quotaBlocked = true;
+
+      if (isset($data['code']) && (string) $data['code'] === '900804') {
+        // Respect the upstream recovery time, plus a two-hour buffer.
+        $retryAt = time() + 2 * 3600;
+        if (!empty($data['nextAccessTime'])) {
+          $apiTime = strtotime($data['nextAccessTime']);
+          if ($apiTime !== false) {
+            $retryAt = max($retryAt, $apiTime + 2 * 3600);
+          }
+        }
+        $reason = 'Enedis 900804';
+      } else {
+        $retryAt = time() + 24 * 3600 + 300;
+        $reason = 'Jeedom Cloud';
+      }
+      $this->quotaRetryAt = $retryAt;
+      log::add(__CLASS__, 'warning', $this->getHumanName() .
+        ' Quota blocked (' . $reason . '), requested retry: ' . date('d/m/Y H:i:s', $retryAt));
+      return array();
+    }
     if (!isset($data['grandeur'][0]['points'])) {
       if (isset($data['error'])) {
         log::add(__CLASS__, 'warning', $this->getHumanName() . ' ' . __('Erreur lors de la récupération des données', __FILE__) . ' ' . $_resource . ' : ' . $data['error'] . (isset($data['error_description']) ? ' ' . $data['error_description'] : ''));
@@ -219,6 +263,11 @@ class enedis extends eqLogic {
     foreach ($data['grandeur'][0]['points'] as $point) {
       $measures[$point['d']] = $point['v'];
     }
+    log::add(__CLASS__, 'info', $this->getHumanName() . ' API ' . $_resource .
+      ' : ' . count($measures) . ' points' .
+      (count($measures) > 0
+        ? ', first=' . min(array_keys($measures)) . ', last=' . max(array_keys($measures))
+        : ', no points'));
     return $measures;
   }
 
