@@ -69,7 +69,7 @@ class enedis extends eqLogic {
     // than the cloud/Enedis backoff requirement.
     $notBefore = empty($options) && $_retryAt === null
       ? strtotime('tomorrow 08:00')
-      : time() + 2 * 3600;
+      : time() + 60;
     if ($_retryAt !== null) {
       $notBefore = max(time() + 60, (int) $_retryAt);
     }
