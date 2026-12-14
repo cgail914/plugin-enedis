@@ -300,13 +300,20 @@ class enedis extends eqLogic {
                 $backfillStart = $this->loadBackfillStart($loadCmd);
                 if ($backfillStart !== null) {
                   $backfillEnd = min(date('Y-m-d'), date('Y-m-d', strtotime('+5 days ' . $backfillStart)));
-                  if ($backfillStart < $recentStart) {
+                  // Avoid a redundant API call while the backfill window overlaps
+                  // the recent request. The rolling 90-day scan will retry the
+                  // old gap when its five-day window is outside the recent period.
+                  if ($backfillEnd <= $recentStart) {
                     log::add(__CLASS__, 'debug', $this->getHumanName() .
                       ' Load curve BACKFILL ' . $measureType . ': ' .
                       $backfillStart . ' -> ' . $backfillEnd);
                     foreach ($this->getMeasures($resource, $backfillStart, $backfillEnd) as $date => $value) {
                       $this->recordData($loadCmd, $value, $date);
                     }
+                  } else {
+                    log::add(__CLASS__, 'debug', $this->getHumanName() .
+                      ' Load curve BACKFILL skipped (overlaps RECENT): ' . $measureType .
+                      ' ' . $backfillStart . ' -> ' . $backfillEnd);
                   }
                 }
               }
