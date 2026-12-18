@@ -420,7 +420,22 @@ class enedis extends eqLogic {
     }
     if (!isset($data['grandeur'][0]['points'])) {
       if (isset($data['error'])) {
-        log::add(__CLASS__, 'warning', $this->getHumanName() . ' ' . __('Erreur lors de la récupération des données', __FILE__) . ' ' . $_resource . ' : ' . $data['error'] . (isset($data['error_description']) ? ' ' . $data['error_description'] : ''));
+        $description = isset($data['error_description']) && is_scalar($data['error_description'])
+          ? (string) $data['error_description'] : '';
+        // The Enedis API returns this specific 404 when no load-curve data
+        // exists for the requested period. Keep other API errors as warnings.
+        $noLoadCurveData = strpos($_resource, 'courbe_de_charge_') === 0
+          && strcasecmp(trim($errorText), 'Not Found') === 0
+          && stripos($description, 'sous-ressource demand') !== false
+          && stripos($description, 'existe pas') !== false;
+        if ($noLoadCurveData) {
+          log::add(__CLASS__, 'info', $this->getHumanName() .
+            ' Aucune donnée disponible pour ' . $_resource . ' : ' . $_start . ' -> ' . $_end);
+        } else {
+          log::add(__CLASS__, 'warning', $this->getHumanName() . ' ' .
+            __('Erreur lors de la récupération des données', __FILE__) .
+            ' ' . $_resource . ' : ' . $data['error'] . ($description !== '' ? ' ' . $description : ''));
+        }
       } else {
         log::add(__CLASS__, 'warning', $this->getHumanName() . ' ' . __('Réponse inattendue pour', __FILE__) . ' ' . $_resource . ' : ' . json_encode($data));
       }
