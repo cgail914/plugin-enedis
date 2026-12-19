@@ -25,39 +25,76 @@ Mieux gérer les retards de publication des mesures Enedis et les trous dans l'h
 - La récupération manuelle des données journalières utilise le chemin historique de calcul des cumuls, distinct du recalcul automatique. Vérifier les cumuls après un import ancien ou partiel.
 - Ce fork a été testé sur une installation Jeedom particulière ; il ne constitue pas une certification de compatibilité avec toutes les versions Jeedom et PHP.
 
-## Installation / mise à jour manuelle
+## Installation sur un Jeedom existant (par-dessus le plugin officiel)
 
-Installer et configurer d'abord le plugin Enedis officiel dans Jeedom, avec les autorisations Enedis habituelles. **Sauvegarder Jeedom avant de remplacer des fichiers du plugin.**
+**Principe :** conserver le plugin Enedis **officiel** installé depuis le Market Jeedom (même équipement, commandes, autorisations et historique), puis remplacer **uniquement le fichier PHP principal** par la version de cette branche. Ce n'est ni une deuxième installation du plugin ni un second équipement Jeedom.
 
-Sur le serveur Jeedom, pour obtenir cette branche :
+> Cette méthode déploie les améliorations de synchronisation situées dans `core/class/enedis.class.php`. Elle ne remplace pas l'ensemble des fichiers du fork et ne fournit donc pas forcément les changements d'interface présents sur la branche. Testée sur une installation existante ; faire une sauvegarde avant usage.
+
+### 1. Préparer
+
+Installer et configurer le plugin **Enedis officiel** depuis Jeedom, si ce n'est pas déjà fait. Vérifier qu'il fonctionne et que les autorisations Enedis sont actives.
+
+Faire une **sauvegarde Jeedom**. Sauvegarder également le fichier qui sera remplacé :
 
 ```bash
-sudo git clone --branch robust-sync --single-branch https://github.com/cgail914/plugin-enedis.git /opt/plugin-enedis-dev
+sudo cp -a /var/www/html/plugins/enedis/core/class/enedis.class.php \
+  /var/www/html/plugins/enedis/core/class/enedis.class.php.before-robust-sync
 ```
 
-> Si `/opt/plugin-enedis-dev` existe déjà, **ne pas cloner une deuxième fois** : utiliser `git pull` ci-dessous.
+### 2. Télécharger notre version (une seule fois)
 
-Pour synchroniser le dépôt local avec les nouveaux commits :
+Exécuter sur le serveur Jeedom avec un utilisateur autorisé à utiliser `sudo` :
+
+```bash
+sudo mkdir -p /opt/plugin-enedis-dev
+sudo chown "$(id -un):$(id -gn)" /opt/plugin-enedis-dev
+git clone --branch robust-sync --single-branch \
+  https://github.com/cgail914/plugin-enedis.git /opt/plugin-enedis-dev
+```
+
+Si le répertoire contient déjà un clone du dépôt, **ne pas refaire `git clone`** ; passer à l'étape suivante.
+
+### 3. Appliquer la version améliorée
 
 ```bash
 git -C /opt/plugin-enedis-dev pull --ff-only origin robust-sync
+sudo cp /opt/plugin-enedis-dev/core/class/enedis.class.php \
+  /var/www/html/plugins/enedis/core/class/enedis.class.php
 ```
 
-Pour déployer **uniquement la classe principale** (utile lors des modifications qui ne touchent que ce fichier) :
+Vérifier la copie :
 
 ```bash
+cmp /opt/plugin-enedis-dev/core/class/enedis.class.php \
+  /var/www/html/plugins/enedis/core/class/enedis.class.php && echo 'OK : identiques'
+```
+
+Il n'est normalement pas nécessaire de redémarrer Jeedom pour remplacer cette classe PHP ; contrôler le journal lors de la prochaine exécution planifiée.
+
+### 4. Mettre à jour ultérieurement
+
+Le dépôt local est conservé dans `/opt`, contrairement à `/tmp` qui peut être nettoyé au redémarrage. Les deux commandes à retenir :
+
+```bash
+git -C /opt/plugin-enedis-dev pull --ff-only origin robust-sync
 sudo cp /opt/plugin-enedis-dev/core/class/enedis.class.php /var/www/html/plugins/enedis/core/class/
 ```
 
-**Important :** cette commande ne copie **pas** tous les fichiers modifiés du fork. Pour une première installation complète de ses fonctionnalités, les autres fichiers du plugin modifiés sur la branche (le cas échéant) doivent également être déployés en conservant la structure de répertoires. Ne pas recopier aveuglément des fichiers locaux de configuration ni écraser des personnalisations sans sauvegarde.
+Ces commandes **ne déploient que la classe PHP**. Si une future version exige d'autres fichiers, consulter les notes du changement avant de déployer.
 
-Pour contrôler la classe installée :
+### Retour arrière
+
+Pour restaurer le fichier du plugin officiel sauvegardé à l'étape 1 :
 
 ```bash
-cmp /opt/plugin-enedis-dev/core/class/enedis.class.php /var/www/html/plugins/enedis/core/class/enedis.class.php && echo 'OK : identiques'
+sudo cp /var/www/html/plugins/enedis/core/class/enedis.class.php.before-robust-sync \
+  /var/www/html/plugins/enedis/core/class/enedis.class.php
 ```
 
-Les mises à jour effectuées depuis le Market Jeedom peuvent remplacer ces fichiers manuellement modifiés : vérifier après une mise à jour officielle.
+Puis vérifier les logs et le fonctionnement de Jeedom. Une réinstallation des fichiers officiels depuis le Market est également possible, mais nécessite de tenir compte des versions et de la sauvegarde Jeedom.
+
+**Attention :** une mise à jour du plugin via le Market peut écraser le fichier personnalisé. Il faudra alors vérifier la compatibilité avec la nouvelle version officielle **avant** de recopier l'ancienne classe du fork. Ne pas recopier automatiquement la classe si la version amont a changé.
 
 ## Vérification
 
