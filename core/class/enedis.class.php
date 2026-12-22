@@ -73,7 +73,7 @@ class enedis extends eqLogic {
             // A one-shot Jeedom cron contains day/month but not year.
             // A missed date therefore appears as next year's occurrence:
             // only accept a run planned for the next four days.
-            $expression = new \\Cron\\CronExpression(checkAndFixCron($cron->getSchedule()), new \\Cron\\FieldFactory);
+            $expression = new \Cron\CronExpression(checkAndFixCron($cron->getSchedule()), new \Cron\FieldFactory);
             $nextRun = $expression->getNextRunDate();
             if ($nextRun->getTimestamp() <= time() + 4 * 86400) {
               $hasUpcoming = true;
