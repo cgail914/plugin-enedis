@@ -389,6 +389,53 @@ class enedis extends eqLogic {
       return array();
     }
     $data = $this->callEnedis('/mesure_synchrone_auto/v2/' . $_resource . '?pointId=' . $this->getConfiguration('usage_point_id') . '&dateDebut=' . $_start . '&dateFin=' . $_end . $_params);
+    // Temporary diagnostics: response envelope only, never log the PDL, tokens,
+    // cloud URL, raw payload or individual consumption values.
+    // This distinguishes a partial API response from a local history issue.
+    $diag = array(
+      'resource' => $_resource,
+      'requested' => $_start . ' -> ' . $_end,
+      'response_type' => gettype($data)
+    );
+    if (is_array($data)) {
+      $diag['top_level_keys'] = array_slice(array_keys($data), 0, 20);
+      $diag['grandeur_count'] = isset($data['grandeur']) && is_array($data['grandeur'])
+        ? count($data['grandeur']) : 0;
+      if (isset($data['grandeur'][0]['points']) && is_array($data['grandeur'][0]['points'])) {
+        $pointDates = array();
+        foreach ($data['grandeur'][0]['points'] as $point) {
+          if (isset($point['d']) && is_string($point['d'])) {
+            $pointDates[] = $point['d'];
+          }
+        }
+        $diag['points'] = count($data['grandeur'][0]['points']);
+        $diag['dated_points'] = count($pointDates);
+        if (count($pointDates) > 0) {
+          $diag['first'] = min($pointDates);
+          $diag['last'] = max($pointDates);
+        }
+      } else {
+        $diag['points'] = 'missing';
+      }
+      if (isset($data['code']) && is_scalar($data['code'])) {
+        $diag['code'] = substr((string) $data['code'], 0, 40);
+      }
+      if (isset($data['error']) && is_scalar($data['error'])) {
+        // Error messages can contain identifiers: report only recognized categories.
+        $errorKind = (string) $data['error'];
+        $diag['error_kind'] = stripos($errorKind, 'Quotas exceeded') !== false
+          ? 'quota'
+          : (strcasecmp(trim($errorKind), 'Not Found') === 0 ? 'Not Found' : 'other');
+      }
+      if (isset($data['error_description']) && is_scalar($data['error_description'])) {
+        $desc = (string) $data['error_description'];
+        $diag['error_description_kind'] = stripos($desc, 'sous-ressource demand') !== false
+          ? 'subresource unavailable' : 'other';
+      }
+    }
+    log::add(__CLASS__, 'info', $this->getHumanName() . ' API DIAG ' .
+      json_encode($diag, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE));
+
     $errorText = isset($data['error']) && is_scalar($data['error']) ? (string) $data['error'] : '';
     $quotaError = is_array($data) && (
       (isset($data['code']) && (string) $data['code'] === '900804') ||
