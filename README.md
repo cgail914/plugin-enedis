@@ -16,6 +16,7 @@ Mieux gérer les retards de publication des mesures Enedis et les trous dans l'h
 - **Cumuls mensuels et annuels** : reconstruction à partir des consommations journalières stockées lorsque le rafraîchissement automatique enregistre de nouvelles données.
 - **Planification** : créneaux à **08 h, 10 h, 12 h, 14 h et 16 h** tant que des données sont à récupérer, sous réserve de quotas et de temporisations. En l'absence de données en attente, le prochain passage est planifié à 08 h le lendemain.
 - **Quotas** : temporisation après les erreurs Enedis `900804` et les dépassements de quota du service Jeedom Cloud.
+- **Reprise après arrêt/redémarrage** : watchdog quotidien via `cronDaily()` de Jeedom. Il détecte une tâche ponctuelle `enedis::pull` absente, désactivée ou périmée et reprogramme le lendemain à 08 h, sans appeler l'API. Les tâches futures valides (y compris les reports liés aux quotas) sont conservées.
 - **Journalisation** : une absence de courbe de charge signalée par le `Not Found` spécifique d'Enedis est journalisée en `INFO` ; les historiques incomplets également. Les autres erreurs et quotas restent signalés séparément.
 
 **Limites connues :**
@@ -95,6 +96,8 @@ sudo cp /var/www/html/plugins/enedis/core/class/enedis.class.php.before-robust-s
 Puis vérifier les logs et le fonctionnement de Jeedom. Une réinstallation des fichiers officiels depuis le Market est également possible, mais nécessite de tenir compte des versions et de la sauvegarde Jeedom.
 
 **Attention :** une mise à jour du plugin via le Market peut écraser le fichier personnalisé. Il faudra alors vérifier la compatibilité avec la nouvelle version officielle **avant** de recopier l'ancienne classe du fork. Ne pas recopier automatiquement la classe si la version amont a changé.
+
+> **Déploiement** : le watchdog est dans `core/class/enedis.class.php`, donc la copie de ce fichier suffit. La vérification est exécutée automatiquement par le cron quotidien des plugins Jeedom ; aucune tâche Linux séparée n'est nécessaire. Les traces temporaires `API DIAG` ont été retirées après le diagnostic de décembre 2026.
 
 ## Vérification
 
