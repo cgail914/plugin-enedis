@@ -52,6 +52,51 @@ class enedis extends eqLogic {
     }
   }
 
+  /**
+   * Jeedom's built-in daily plugin cron: recover a missed one-shot pull after
+   * shutdown/reboot. No API request is made by this watchdog.
+   */
+  public static function cronDaily() {
+    foreach (self::byType(__CLASS__) as $eqLogic) {
+      if ($eqLogic->getIsEnable() != 1) {
+        continue;
+      }
+      try {
+        $crons = cron::searchClassAndFunction(__CLASS__, 'pull',
+          '"enedis_id":' . intval($eqLogic->getId()));
+        $hasUpcoming = false;
+        foreach ($crons as $cron) {
+          if ($cron->getEnable() != 1) {
+            continue;
+          }
+          try {
+            // A one-shot Jeedom cron contains day/month but not year.
+            // A missed date therefore appears as next year's occurrence:
+            // only accept a run planned for the next four days.
+            $expression = new \\Cron\\CronExpression(checkAndFixCron($cron->getSchedule()), new \\Cron\\FieldFactory);
+            $nextRun = $expression->getNextRunDate();
+            if ($nextRun->getTimestamp() <= time() + 4 * 86400) {
+              $hasUpcoming = true;
+              break;
+            }
+          } catch (Exception $e) {
+            log::add(__CLASS__, 'warning', $eqLogic->getHumanName() .
+              ' Watchdog: invalid pull schedule (' . $e->getMessage() . ')');
+          }
+        }
+        if (!$hasUpcoming) {
+          log::add(__CLASS__, 'warning', $eqLogic->getHumanName() .
+            ' Watchdog: no upcoming Enedis pull found; rescheduling without API call');
+          // Next morning at 08:00. reschedule() also removes the stale one-shot task.
+          $eqLogic->reschedule();
+        }
+      } catch (Exception $e) {
+        log::add(__CLASS__, 'error', $eqLogic->getHumanName() .
+          ' Watchdog: unable to check Enedis pull (' . $e->getMessage() . ')');
+      }
+    }
+  }
+
   public static function pull($options) {
     $eqLogic = self::byId($options['enedis_id']);
     if (!is_object($eqLogic)) {
@@ -389,53 +434,6 @@ class enedis extends eqLogic {
       return array();
     }
     $data = $this->callEnedis('/mesure_synchrone_auto/v2/' . $_resource . '?pointId=' . $this->getConfiguration('usage_point_id') . '&dateDebut=' . $_start . '&dateFin=' . $_end . $_params);
-    // Temporary diagnostics: response envelope only, never log the PDL, tokens,
-    // cloud URL, raw payload or individual consumption values.
-    // This distinguishes a partial API response from a local history issue.
-    $diag = array(
-      'resource' => $_resource,
-      'requested' => $_start . ' -> ' . $_end,
-      'response_type' => gettype($data)
-    );
-    if (is_array($data)) {
-      $diag['top_level_keys'] = array_slice(array_keys($data), 0, 20);
-      $diag['grandeur_count'] = isset($data['grandeur']) && is_array($data['grandeur'])
-        ? count($data['grandeur']) : 0;
-      if (isset($data['grandeur'][0]['points']) && is_array($data['grandeur'][0]['points'])) {
-        $pointDates = array();
-        foreach ($data['grandeur'][0]['points'] as $point) {
-          if (isset($point['d']) && is_string($point['d'])) {
-            $pointDates[] = $point['d'];
-          }
-        }
-        $diag['points'] = count($data['grandeur'][0]['points']);
-        $diag['dated_points'] = count($pointDates);
-        if (count($pointDates) > 0) {
-          $diag['first'] = min($pointDates);
-          $diag['last'] = max($pointDates);
-        }
-      } else {
-        $diag['points'] = 'missing';
-      }
-      if (isset($data['code']) && is_scalar($data['code'])) {
-        $diag['code'] = substr((string) $data['code'], 0, 40);
-      }
-      if (isset($data['error']) && is_scalar($data['error'])) {
-        // Error messages can contain identifiers: report only recognized categories.
-        $errorKind = (string) $data['error'];
-        $diag['error_kind'] = stripos($errorKind, 'Quotas exceeded') !== false
-          ? 'quota'
-          : (strcasecmp(trim($errorKind), 'Not Found') === 0 ? 'Not Found' : 'other');
-      }
-      if (isset($data['error_description']) && is_scalar($data['error_description'])) {
-        $desc = (string) $data['error_description'];
-        $diag['error_description_kind'] = stripos($desc, 'sous-ressource demand') !== false
-          ? 'subresource unavailable' : 'other';
-      }
-    }
-    log::add(__CLASS__, 'info', $this->getHumanName() . ' API DIAG ' .
-      json_encode($diag, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE));
-
     $errorText = isset($data['error']) && is_scalar($data['error']) ? (string) $data['error'] : '';
     $quotaError = is_array($data) && (
       (isset($data['code']) && (string) $data['code'] === '900804') ||
